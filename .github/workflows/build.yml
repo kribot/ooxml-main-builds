@@ -1,0 +1,160 @@
+name: Build ooxml main
+
+# Builds ooxml-core and ooxml-ui from the main branch of ChristopherVR/ooxml and publishes the two
+# npm tarballs as a release of this repository, one per upstream commit (tag main-<sha>). A commit
+# already built is skipped, so a run with nothing new costs a few seconds.
+#
+# The build runs upstream code and its dependencies, so it gets a read-only token; only the publish
+# job, which runs none of it, may write to this repository.
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream branch, tag or commit to build
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ChristopherVR/ooxml
+  # Releases older than this are deleted (about 48 MB each); the latest one is always kept.
+  KEEP_DAYS: 30
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+      short: ${{ steps.head.outputs.short }}
+      exists: ${{ steps.head.outputs.exists }}
+    steps:
+      - name: Resolve the upstream commit
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || 'main' }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::Not a commit: $sha"; exit 1; fi
+          short=${sha:0:10}
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          if gh release view "main-$short" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "main-$short is already built."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.exists != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      # Upstream's own setup: Node, Bun and a frozen-lockfile install. Its cache must stay off when
+      # the commit built is not the one that triggered the run.
+      - uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+
+      - name: Build
+        run: |
+          bun run build
+          bun run --cwd src/ui build
+
+      # Version <next patch>-main.<date>.g<sha>: never mistaken for an npm release, and ordered by date.
+      - name: Pack
+        env:
+          SHORT: ${{ needs.resolve.outputs.short }}
+        run: |
+          set -euo pipefail
+          day=$(date -u +%Y%m%d)
+          mkdir -p "$RUNNER_TEMP/out"
+          for dir in src/core src/ui; do
+            node -e '
+              const fs = require("fs");
+              const file = process.argv[1] + "/package.json";
+              const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+              const [major, minor, patch] = pkg.version.split("-")[0].split(".").map(Number);
+              pkg.version = `${major}.${minor}.${patch + 1}-main.${process.argv[2]}.g${process.argv[3]}`;
+              fs.writeFileSync(file, JSON.stringify(pkg, null, "\t") + "\n");
+              console.log(pkg.name, pkg.version);
+            ' "$dir" "$day" "$SHORT"
+            (cd "$dir" && npm pack --pack-destination "$RUNNER_TEMP/out")
+          done
+          ls -l "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarballs
+          path: ${{ runner.temp }}/out/*.tgz
+          retention-days: 1
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tarballs
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          SHORT: ${{ needs.resolve.outputs.short }}
+        run: |
+          set -euo pipefail
+          core=$(cd out && ls ooxml-core-*.tgz)
+          ui=$(cd out && ls ooxml-ui-*.tgz)
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/main-$SHORT"
+          {
+            echo "Built from [$UPSTREAM@$SHORT](https://github.com/$UPSTREAM/commit/$SHA) (main). Unofficial build, not an npm release of ooxml."
+            echo
+            echo '```json'
+            echo '"overrides": {'
+            echo "  \"ooxml-core\": \"$base/$core\","
+            echo "  \"ooxml-ui\": \"$base/$ui\""
+            echo '}'
+            echo '```'
+          } > notes.md
+          gh release create "main-$SHORT" -R "$GITHUB_REPOSITORY" --latest \
+            --title "main $SHORT ($(date -u +%Y-%m-%d))" --notes-file notes.md out/*.tgz
+
+  prune:
+    needs: resolve
+    if: always() && needs.resolve.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d "-$KEEP_DAYS days" +%s)
+          gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName,createdAt,isLatest \
+            --jq ".[] | select((.isLatest | not) and ((.createdAt | fromdateiso8601) < $cutoff)) | .tagName" |
+            while read -r tag; do
+              echo "Deleting $tag"
+              gh release delete "$tag" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            done
