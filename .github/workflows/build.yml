@@ -1,8 +1,13 @@
 name: Build ooxml main
 
-# Builds ooxml-core and ooxml-ui from the main branch of ChristopherVR/ooxml and publishes the two
-# npm tarballs as a release of this repository, one per upstream commit (tag main-<sha>). A commit
-# already built is skipped, so a run with nothing new costs a few seconds.
+# Builds ooxml-core, ooxml-ui, docx-core and docx-angular-viewer from the main branch of
+# ChristopherVR/ooxml and publishes the npm tarballs as a release of this repository.
+#
+# - Scheduled runs build main, one release per upstream commit (tag main-<sha>). A commit already
+#   built is skipped, so a run with nothing new costs a few seconds.
+# - A manual run can also merge pull requests or branches on top of the ref, to try them before
+#   they land (tag test-<sha>-<what was merged>-<hash of their heads>). Such a release is never
+#   marked latest.
 #
 # The build runs upstream code and its dependencies, so it gets a read-only token; only the publish
 # job, which runs none of it, may write to this repository.
@@ -14,17 +19,22 @@ on:
       ref:
         description: Upstream branch, tag or commit to build
         default: main
+      merge:
+        description: >-
+          Space-separated list merged on top of the ref, in order: an upstream pull request number
+          (1096) or a branch of a fork (owner:branch)
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: build
+  group: build-${{ inputs.merge || 'main' }}
   cancel-in-progress: false
 
 env:
   UPSTREAM: ChristopherVR/ooxml
-  # Releases older than this are deleted (about 48 MB each); the latest one is always kept.
+  # Releases older than this are deleted (about 50 MB each); the latest one is always kept.
   KEEP_DAYS: 30
 
 jobs:
@@ -33,22 +43,53 @@ jobs:
     outputs:
       sha: ${{ steps.head.outputs.sha }}
       short: ${{ steps.head.outputs.short }}
+      tag: ${{ steps.head.outputs.tag }}
+      heads: ${{ steps.head.outputs.heads }}
       exists: ${{ steps.head.outputs.exists }}
     steps:
-      - name: Resolve the upstream commit
+      - name: Resolve the upstream commit and what to merge
         id: head
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.ref || 'main' }}
+          MERGE: ${{ inputs.merge || '' }}
         run: |
           set -euo pipefail
           sha=$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)
           if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::Not a commit: $sha"; exit 1; fi
           short=${sha:0:10}
+          # Each item becomes "<repository> <ref> <head sha>" on one line of heads.
+          heads=''
+          slug=''
+          for item in $MERGE; do
+            if [[ "$item" =~ ^[0-9]+$ ]]; then
+              repo=$UPSTREAM; ref="pull/$item/head"
+              head=$(gh api "repos/$UPSTREAM/pulls/$item" --jq .head.sha)
+              name="pr$item"
+            elif [[ "$item" =~ ^([A-Za-z0-9-]+):([A-Za-z0-9._/-]+)$ ]]; then
+              owner=${BASH_REMATCH[1]}; ref=${BASH_REMATCH[2]}
+              repo="$owner/$(gh api "repos/$UPSTREAM" --jq .name)"
+              head=$(gh api "repos/$repo/commits/$ref" --jq .sha)
+              name=$(echo "$owner-$ref" | tr '/._' '---')
+            else
+              echo "::error::Not a pull request number or owner:branch: $item"; exit 1
+            fi
+            if ! [[ "$head" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::No head for $item"; exit 1; fi
+            heads+="$repo $ref $head"$'\n'
+            slug+="${slug:+_}$name"
+          done
+          if [ -n "$heads" ]; then
+            hash=$(printf '%s' "$heads" | sha256sum | cut -c1-7)
+            tag="test-$short-${slug:0:60}-$hash"
+          else
+            tag="main-$short"
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "short=$short" >> "$GITHUB_OUTPUT"
-          if gh release view "main-$short" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "main-$short is already built."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          { echo 'heads<<EOF'; printf '%s' "$heads"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$tag is already built."
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -64,7 +105,23 @@ jobs:
         with:
           repository: ${{ env.UPSTREAM }}
           ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Merge the requested heads
+        if: needs.resolve.outputs.heads != ''
+        env:
+          HEADS: ${{ needs.resolve.outputs.heads }}
+        run: |
+          set -euo pipefail
+          while read -r repo ref head; do
+            [ -n "$repo" ] || continue
+            git fetch --no-tags "https://github.com/$repo.git" "$ref"
+            if [ "$(git rev-parse FETCH_HEAD)" != "$head" ]; then echo "::error::$repo $ref moved"; exit 1; fi
+            git -c user.name=build -c user.email=build@localhost merge --no-edit --no-ff FETCH_HEAD \
+              || { echo "::error::$repo $ref does not merge cleanly"; git diff --name-only --diff-filter=U; exit 1; }
+          done <<< "$HEADS"
+          git log --oneline -n 5
 
       # Upstream's own setup: Node, Bun and a frozen-lockfile install. Its cache must stay off when
       # the commit built is not the one that triggered the run.
@@ -76,25 +133,42 @@ jobs:
         run: |
           bun run build
           bun run --cwd src/ui build
+          bun run --cwd viewers/docx build:packages
 
-      # Version <next patch>-main.<date>.g<sha>: never mistaken for an npm release, and ordered by date.
+      # Version <next patch>-<main|test>.<date>.g<sha>[.<hash>]: never mistaken for an npm release,
+      # and ordered by date. The four packages depend on each other's exact build.
       - name: Pack
         env:
           SHORT: ${{ needs.resolve.outputs.short }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
           day=$(date -u +%Y%m%d)
+          kind=main; extra=''
+          if [[ "$TAG" == test-* ]]; then kind=test; extra=".${TAG##*-}"; fi
+          node -e '
+            const fs = require("fs");
+            const [day, short, kind, extra] = process.argv.slice(1);
+            const dirs = ["src/core", "src/ui", "viewers/docx/packages/core", "viewers/docx/packages/angular"];
+            const pkgs = dirs.map((dir) => ({ file: dir + "/package.json", json: JSON.parse(fs.readFileSync(dir + "/package.json", "utf8")) }));
+            const versions = {};
+            for (const { json } of pkgs) {
+              const [major, minor, patch] = json.version.split("-")[0].split(".").map(Number);
+              json.version = `${major}.${minor}.${patch + 1}-${kind}.${day}.g${short}${extra}`;
+              versions[json.name] = json.version;
+            }
+            for (const { file, json } of pkgs) {
+              for (const field of ["dependencies", "peerDependencies"]) {
+                for (const name of Object.keys(json[field] || {})) {
+                  if (versions[name]) json[field][name] = versions[name];
+                }
+              }
+              fs.writeFileSync(file, JSON.stringify(json, null, "\t") + "\n");
+              console.log(json.name, json.version);
+            }
+          ' "$day" "$SHORT" "$kind" "$extra"
           mkdir -p "$RUNNER_TEMP/out"
-          for dir in src/core src/ui; do
-            node -e '
-              const fs = require("fs");
-              const file = process.argv[1] + "/package.json";
-              const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
-              const [major, minor, patch] = pkg.version.split("-")[0].split(".").map(Number);
-              pkg.version = `${major}.${minor}.${patch + 1}-main.${process.argv[2]}.g${process.argv[3]}`;
-              fs.writeFileSync(file, JSON.stringify(pkg, null, "\t") + "\n");
-              console.log(pkg.name, pkg.version);
-            ' "$dir" "$day" "$SHORT"
+          for dir in src/core src/ui viewers/docx/packages/core viewers/docx/packages/angular; do
             (cd "$dir" && npm pack --pack-destination "$RUNNER_TEMP/out")
           done
           ls -l "$RUNNER_TEMP/out"
@@ -121,23 +195,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.resolve.outputs.sha }}
           SHORT: ${{ needs.resolve.outputs.short }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          HEADS: ${{ needs.resolve.outputs.heads }}
         run: |
           set -euo pipefail
-          core=$(cd out && ls ooxml-core-*.tgz)
-          ui=$(cd out && ls ooxml-ui-*.tgz)
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/main-$SHORT"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          url() { echo "$base/$(cd out && ls "$1"-[0-9]*.tgz)"; }
           {
-            echo "Built from [$UPSTREAM@$SHORT](https://github.com/$UPSTREAM/commit/$SHA) (main). Unofficial build, not an npm release of ooxml."
+            echo "Built from [$UPSTREAM@$SHORT](https://github.com/$UPSTREAM/commit/$SHA). Unofficial build, not an npm release of ooxml."
+            if [ -n "$HEADS" ]; then
+              echo
+              echo "Merged on top, in order:"
+              while read -r repo ref head; do
+                [ -n "$repo" ] || continue
+                echo "- [$repo $ref](https://github.com/$repo/commit/$head) at ${head:0:10}"
+              done <<< "$HEADS"
+            fi
             echo
             echo '```json'
+            echo '"dependencies": {'
+            echo "  \"docx-angular-viewer\": \"$(url docx-angular-viewer)\","
+            echo "  \"docx-core\": \"$(url docx-core)\","
+            echo "  \"ooxml-core\": \"$(url ooxml-core)\","
+            echo "  \"ooxml-ui\": \"$(url ooxml-ui)\""
+            echo '},'
             echo '"overrides": {'
-            echo "  \"ooxml-core\": \"$base/$core\","
-            echo "  \"ooxml-ui\": \"$base/$ui\""
+            echo '  "docx-core": "$docx-core",'
+            echo '  "ooxml-core": "$ooxml-core",'
+            echo '  "ooxml-ui": "$ooxml-ui"'
             echo '}'
             echo '```'
           } > notes.md
-          gh release create "main-$SHORT" -R "$GITHUB_REPOSITORY" --latest \
-            --title "main $SHORT ($(date -u +%Y-%m-%d))" --notes-file notes.md out/*.tgz
+          latest=true
+          [[ "$TAG" == test-* ]] && latest=false
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --latest="$latest" \
+            --title "$TAG ($(date -u +%Y-%m-%d))" --notes-file notes.md out/*.tgz
 
   prune:
     needs: resolve
